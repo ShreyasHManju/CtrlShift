@@ -52,9 +52,8 @@ class AdaptiveCursorOverlay(QWidget):
         dy = ty - cy
 
         if abs(dx) > 0.0001 or abs(dy) > 0.0001:
-            # High-refresh 90 FPS continuous exponential smoothing:
-            # Eliminates micro-stutter with smooth frame-rate independent convergence
-            factor = 1.0 - math.exp(-32.0 * dt)
+            # High-refresh 90 FPS continuous exponential smoothing (tightly coupled to target_norm_pos)
+            factor = 1.0 - math.exp(-45.0 * dt)
             self.display_norm_pos = (
                 cx + dx * factor,
                 cy + dy * factor
@@ -68,6 +67,9 @@ class AdaptiveCursorOverlay(QWidget):
     def update_gesture_event(self, event: GestureEvent, is_large: bool = False):
         self.gesture_event = event
         self.target_norm_pos = event.cursor_pos
+        # Snap visible dot on discrete click events so feedback matches exact click coordinates
+        if event.gesture in (GestureType.PINCH_CLICK, GestureType.DWELL_CLICK, GestureType.DOUBLE_CLICK):
+            self.display_norm_pos = event.cursor_pos
         self.dwell_progress = getattr(event, "dwell_progress", 0.0)
         self.is_large_target = is_large
         self.update()

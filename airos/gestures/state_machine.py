@@ -172,6 +172,8 @@ class GestureStateMachine:
         self.pinch_anchor = (0.5, 0.5)
         self.last_click_time = 0.0
         self.is_dragging = False
+        self._pinch_lost_since: Optional[float] = None
+        self.PINCH_DROPOUT_GRACE_SEC = 0.16
 
         # Dwell Click state
         self.dwell_anchor = (0.5, 0.5)
@@ -191,6 +193,7 @@ class GestureStateMachine:
     def reset(self):
         self.is_pinched = False
         self.is_dragging = False
+        self._pinch_lost_since = None
         self.prev_scroll_y = None
         self.dwell_start_time = 0.0
         self.dwell_progress = 0.0
@@ -229,6 +232,7 @@ class GestureStateMachine:
             if self.is_dragging:
                 self.is_dragging = False
                 self.is_pinched = False
+                self._pinch_lost_since = None
                 return GestureEvent(
                     gesture=GestureType.NONE,
                     cursor_pos=(self.smoothed_x, self.smoothed_y),
@@ -238,6 +242,21 @@ class GestureStateMachine:
                     state_description="Tracking Lost (Drag Released)",
                     dwell_progress=0.0
                 )
+            # Brief bounded dropout grace period during a stationary pinch (never emits a click)
+            if self.is_pinched:
+                if self._pinch_lost_since is None:
+                    self._pinch_lost_since = now
+                if (now - self._pinch_lost_since) <= self.PINCH_DROPOUT_GRACE_SEC:
+                    return GestureEvent(
+                        gesture=GestureType.HOVER,
+                        cursor_pos=self.pinch_anchor,
+                        raw_point=self.pinch_anchor,
+                        delta=(0.0, 0.0),
+                        confidence=0.0,
+                        timestamp=now,
+                        state_description="Pinch Signal Gap (Holding)",
+                        dwell_progress=0.0
+                    )
             self.reset()
             return GestureEvent(
                 gesture=GestureType.NONE,
@@ -248,6 +267,9 @@ class GestureStateMachine:
                 state_description="No Hand Detected",
                 dwell_progress=0.0
             )
+
+        # Valid hand frame recovered — clear any pending pinch dropout timer
+        self._pinch_lost_since = None
 
         # 1. Finger Extension Status
         index_up = hand.finger_extended(INDEX_TIP, INDEX_PIP)
@@ -276,7 +298,11 @@ class GestureStateMachine:
         rel_pinch = pinch_dist / max(0.06, hand_scale)
         
         pinch_thresh = float(self.config.get("click_pinch_threshold", 0.070))
-        currently_pinching = (pinch_dist < pinch_thresh) or (rel_pinch < 0.38)
+        if self.is_pinched:
+            # Hysteresis: wider release threshold prevents rapid flicker near the boundary
+            currently_pinching = (pinch_dist < pinch_thresh * 1.35) or (rel_pinch < 0.50)
+        else:
+            currently_pinching = (pinch_dist < pinch_thresh) or (rel_pinch < 0.38)
 
         # Pre-pinch aim stabilization damping: damp movement when fingers contract to pinch
         # Prevents cursor from jumping or sliding away right before click threshold
@@ -314,9 +340,9 @@ class GestureStateMachine:
 
             anchor_dist = math.hypot(self.smoothed_x - self.pinch_anchor[0], self.smoothed_y - self.pinch_anchor[1])
 
-            # IMPORTANT: Drag activates ONLY when the user intentionally moves their hand while pinched (> 0.042)
-            # Stationary pinch never aborts clicks into drags
-            if anchor_dist > 0.042:
+            # Drag activates only on intentional movement (> 0.055) after a brief hold (> 80 ms),
+            # preventing slight finger-squeeze drift from converting a stationary pinch into a drag.
+            if self.is_dragging or (anchor_dist > 0.055 and (now - self.pinch_start_time) > 0.08):
                 self.is_dragging = True
                 return GestureEvent(
                     gesture=GestureType.DRAG,

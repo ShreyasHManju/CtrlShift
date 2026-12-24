@@ -19,7 +19,7 @@ from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QLabel, QPushButton, QGridLayout,
     QFrame, QApplication, QMessageBox, QScrollArea
 )
-from PySide6.QtCore import Qt, QPoint, QRect, QTimer, QSize, Signal
+from PySide6.QtCore import Qt, QPoint, QPointF, QRect, QTimer, QSize, QEvent, Signal
 from PySide6.QtGui import QPainter, QLinearGradient, QColor, QFont, QIcon, QMouseEvent, QWheelEvent, QPixmap, QKeyEvent
 
 from airos.desktop.theme import get_theme
@@ -301,6 +301,8 @@ class AirOSShell(QWidget):
         self.windows_by_workspace = {0: {}, 1: {}}
         self.active_window: Optional[AirWindow] = None
         self.is_tracking_paused = False
+        self._gesture_drag_target: Optional[QWidget] = None
+        self._gesture_drag_window: Optional[AirWindow] = None
 
         # Input & Gestures
         self.state_machine = GestureStateMachine(config=self.settings._settings)
@@ -568,6 +570,7 @@ class AirOSShell(QWidget):
 
         # 3. Gesture Actions
         if event.gesture in (GestureType.PINCH_CLICK, GestureType.DWELL_CLICK):
+            self._release_internal_drag()
             # Clean up native drag if active
             if self.native_adapter.enabled and self.native_adapter.is_mouse_down:
                 self.native_adapter.mouse_up()
@@ -577,6 +580,7 @@ class AirOSShell(QWidget):
                 self.native_adapter.click(event.cursor_pos[0], event.cursor_pos[1])
 
         elif event.gesture == GestureType.DOUBLE_CLICK:
+            self._release_internal_drag()
             if self.native_adapter.enabled and self.native_adapter.is_mouse_down:
                 self.native_adapter.mouse_up()
             self._simulate_double_click_at(cx, cy)
@@ -585,12 +589,31 @@ class AirOSShell(QWidget):
                 self.native_adapter.double_click(event.cursor_pos[0], event.cursor_pos[1])
 
         elif event.gesture == GestureType.DRAG:
-            # AirOS active window movement
-            if self.active_window and not self.active_window.is_maximized_state:
-                dx = int(event.delta[0] * self.width())
-                dy = int(event.delta[1] * self.height())
-                self.active_window.move(self.active_window.pos() + QPoint(dx, dy))
-            # Desktop bridge native drag
+            dx = int(event.delta[0] * self.width())
+            dy = int(event.delta[1] * self.height())
+            if self._gesture_drag_window is not None:
+                # Continue locked title-bar window drag (never move maximized/hidden windows)
+                win = self._gesture_drag_window
+                if win.isVisible() and not win.is_maximized_state:
+                    win.move(win.pos() + QPoint(dx, dy))
+                else:
+                    self._release_internal_drag()
+            elif self._gesture_drag_target is not None:
+                # Continue locked internal control drag (never moves parent window)
+                self._begin_or_update_internal_drag(cx, cy)
+            else:
+                target = self._find_target_widget(cx, cy)
+                win = self._resolve_title_bar_window(target)
+                if win is not None:
+                    win.bring_to_front()
+                    self.active_window = win
+                    self._gesture_drag_window = win
+                    self._keep_cursor_on_top()
+                    win.move(win.pos() + QPoint(dx, dy))
+                else:
+                    # Pure internal Qt drag for sliders, scrollbars, and in-app controls
+                    self._begin_or_update_internal_drag(cx, cy)
+            # Desktop bridge native drag (remains disabled when native_input_enabled=false)
             if self.native_adapter.enabled:
                 if not self.native_adapter.is_mouse_down:
                     self.native_adapter.mouse_down(event.cursor_pos[0], event.cursor_pos[1])
@@ -598,6 +621,7 @@ class AirOSShell(QWidget):
                     self.native_adapter.move_cursor(event.cursor_pos[0], event.cursor_pos[1])
 
         elif event.gesture == GestureType.SCROLL:
+            self._release_internal_drag()
             if self.native_adapter.enabled and self.native_adapter.is_mouse_down:
                 self.native_adapter.mouse_up()
             self._simulate_scroll_at(cx, cy, event.delta[1])
@@ -605,6 +629,7 @@ class AirOSShell(QWidget):
                 self.native_adapter.scroll(event.delta[1])
 
         else:
+            self._release_internal_drag()
             # If we transitioned out of drag, release native mouse button
             if self.native_adapter.enabled and self.native_adapter.is_mouse_down:
                 self.native_adapter.mouse_up()
@@ -618,88 +643,214 @@ class AirOSShell(QWidget):
             elif event.gesture == GestureType.SWIPE_LEFT:
                 self.taskbar.set_workspace(0)
 
+    def _find_target_widget(self, x: int, y: int) -> Optional[QWidget]:
+        """Recursively resolves the deepest visible, non-transparent child widget at shell coords (x, y)."""
+        if not self.rect().contains(x, y):
+            return None
+        current: QWidget = self
+        local_pt = QPoint(x, y)
+        while True:
+            next_child: Optional[QWidget] = None
+            for obj in reversed(current.children()):
+                if not isinstance(obj, QWidget):
+                    continue
+                if obj is self.cursor_overlay:
+                    continue
+                if not obj.isVisible():
+                    continue
+                if obj.testAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents):
+                    continue
+                if obj.geometry().contains(local_pt):
+                    next_child = obj
+                    break
+            if next_child is None:
+                return current if current is not self else None
+            local_pt = next_child.mapFromParent(local_pt)
+            current = next_child
+
     def _simulate_hover_at(self, x: int, y: int):
-        target = self.childAt(x, y)
-        if target and target != self.cursor_overlay:
-            local_pos = target.mapFromGlobal(self.mapToGlobal(QPoint(x, y)))
-            move_evt = QMouseEvent(
-                QMouseEvent.MouseMove,
-                local_pos,
-                self.mapToGlobal(QPoint(x, y)),
-                Qt.NoButton,
-                Qt.NoButton,
-                Qt.NoModifier
-            )
-            QApplication.sendEvent(target, move_evt)
+        target = self._find_target_widget(x, y)
+        if not target:
+            return
+        global_pos = self.mapToGlobal(QPoint(x, y))
+        local_pos = target.mapFromGlobal(global_pos)
+        move_evt = QMouseEvent(
+            QEvent.Type.MouseMove,
+            QPointF(local_pos),
+            QPointF(global_pos),
+            Qt.MouseButton.NoButton,
+            Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        )
+        QApplication.sendEvent(target, move_evt)
 
     def _simulate_click_at(self, x: int, y: int):
         try:
-            target = self.childAt(x, y)
-            if target == self.cursor_overlay:
-                self.cursor_overlay.hide()
-                target = self.childAt(x, y)
-                self.cursor_overlay.show()
+            target = self._find_target_widget(x, y)
+            if not target:
+                return
 
-            if target:
-                # Check if clicking on desktop shortcut item
-                p = target
-                while p and p != self:
-                    if isinstance(p, DesktopShortcutItem):
-                        p.on_launch()
-                        return
-                    if isinstance(p, AirWindow):
-                        p.bring_to_front()
-                        self.active_window = p
-                        break
-                    p = p.parent()
+            p = target
+            while p and p != self:
+                if isinstance(p, DesktopShortcutItem):
+                    p.on_launch()
+                    return
+                if isinstance(p, AirWindow):
+                    p.bring_to_front()
+                    self.active_window = p
+                    self._keep_cursor_on_top()
+                    break
+                p = p.parent()
 
-                local_pos = target.mapFromGlobal(self.mapToGlobal(QPoint(x, y)))
-                press_evt = QMouseEvent(QMouseEvent.MouseButtonPress, local_pos, self.mapToGlobal(QPoint(x, y)), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
-                release_evt = QMouseEvent(QMouseEvent.MouseButtonRelease, local_pos, self.mapToGlobal(QPoint(x, y)), Qt.LeftButton, Qt.NoButton, Qt.NoModifier)
-                QApplication.sendEvent(target, press_evt)
-                QApplication.sendEvent(target, release_evt)
-                if isinstance(target, QPushButton):
-                    try:
-                        target.animateClick()
-                    except Exception:
-                        pass
+            global_pos = self.mapToGlobal(QPoint(x, y))
+            local_pos = target.mapFromGlobal(global_pos)
+            press_evt = QMouseEvent(
+                QEvent.Type.MouseButtonPress,
+                QPointF(local_pos),
+                QPointF(global_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            release_evt = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(local_pos),
+                QPointF(global_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(target, press_evt)
+            QApplication.sendEvent(target, release_evt)
         except Exception as e:
             print(f"[AirOS Shell] Click simulation warning: {e}")
 
     def _simulate_double_click_at(self, x: int, y: int):
         try:
-            target = self.childAt(x, y)
-            if target == self.cursor_overlay:
-                self.cursor_overlay.hide()
-                target = self.childAt(x, y)
-                self.cursor_overlay.show()
+            target = self._find_target_widget(x, y)
+            if not target:
+                return
 
-            if target:
-                p = target
-                while p and p != self:
-                    if isinstance(p, DesktopShortcutItem):
-                        p.on_launch()
-                        return
-                    if isinstance(p, AirWindow):
-                        p.bring_to_front()
-                        self.active_window = p
-                        break
-                    p = p.parent()
+            p = target
+            while p and p != self:
+                if isinstance(p, DesktopShortcutItem):
+                    p.on_launch()
+                    return
+                if isinstance(p, AirWindow):
+                    p.bring_to_front()
+                    self.active_window = p
+                    self._keep_cursor_on_top()
+                    break
+                p = p.parent()
 
-                local_pos = target.mapFromGlobal(self.mapToGlobal(QPoint(x, y)))
-                dbl_evt = QMouseEvent(QMouseEvent.MouseButtonDblClick, local_pos, self.mapToGlobal(QPoint(x, y)), Qt.LeftButton, Qt.LeftButton, Qt.NoModifier)
-                QApplication.sendEvent(target, dbl_evt)
+            global_pos = self.mapToGlobal(QPoint(x, y))
+            local_pos = target.mapFromGlobal(global_pos)
+            dbl_evt = QMouseEvent(
+                QEvent.Type.MouseButtonDblClick,
+                QPointF(local_pos),
+                QPointF(global_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.LeftButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(target, dbl_evt)
         except Exception as e:
             print(f"[AirOS Shell] Double click simulation warning: {e}")
 
+    def _begin_or_update_internal_drag(self, x: int, y: int):
+        """Internal-only Qt mouse press/move tracking for gesture dragging (no OS cursor calls)."""
+        try:
+            global_pos = self.mapToGlobal(QPoint(x, y))
+            if self._gesture_drag_target is None:
+                target = self._find_target_widget(x, y)
+                if not target:
+                    return
+                self._gesture_drag_target = target
+                local_pos = target.mapFromGlobal(global_pos)
+                press_evt = QMouseEvent(
+                    QEvent.Type.MouseButtonPress,
+                    QPointF(local_pos),
+                    QPointF(global_pos),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(target, press_evt)
+            else:
+                target = self._gesture_drag_target
+                if not target.isVisible():
+                    self._release_internal_drag()
+                    return
+                local_pos = target.mapFromGlobal(global_pos)
+                move_evt = QMouseEvent(
+                    QEvent.Type.MouseMove,
+                    QPointF(local_pos),
+                    QPointF(global_pos),
+                    Qt.MouseButton.LeftButton,
+                    Qt.MouseButton.LeftButton,
+                    Qt.KeyboardModifier.NoModifier,
+                )
+                QApplication.sendEvent(target, move_evt)
+        except Exception as e:
+            print(f"[AirOS Shell] Internal drag warning: {e}")
+            self._release_internal_drag()
+
+    def _resolve_title_bar_window(self, target: Optional[QWidget]) -> Optional[AirWindow]:
+        """Returns the owning non-maximized AirWindow only when target is its title bar or title label."""
+        if target is None:
+            return None
+        p: Optional[QWidget] = target
+        while p is not None and p is not self:
+            if isinstance(p, AirWindow):
+                if p.is_maximized_state:
+                    return None
+                if target is p.title_bar or target is p.title_label:
+                    return p
+                return None
+            p = p.parent() if isinstance(p.parent(), QWidget) else None
+        return None
+
+    def _release_internal_drag(self):
+        """Always releases any active internal window drag or synthetic left button hold."""
+        self._gesture_drag_window = None
+        target = self._gesture_drag_target
+        self._gesture_drag_target = None
+        if target is None:
+            return
+        try:
+            global_pos = target.mapToGlobal(target.rect().center())
+            local_pos = target.mapFromGlobal(global_pos)
+            release_evt = QMouseEvent(
+                QEvent.Type.MouseButtonRelease,
+                QPointF(local_pos),
+                QPointF(global_pos),
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+            )
+            QApplication.sendEvent(target, release_evt)
+        except Exception:
+            pass
+
     def _simulate_scroll_at(self, x: int, y: int, delta: float):
         try:
-            target = self.childAt(x, y)
-            if target:
-                local_pos = target.mapFromGlobal(self.mapToGlobal(QPoint(x, y)))
-                angle_delta = QPoint(0, int(delta * 120))
-                wheel_evt = QWheelEvent(local_pos, self.mapToGlobal(QPoint(x, y)), QPoint(), angle_delta, Qt.NoButton, Qt.NoModifier, Qt.ScrollUpdate, False)
-                QApplication.sendEvent(target, wheel_evt)
+            target = self._find_target_widget(x, y)
+            if not target:
+                return
+            global_pos = self.mapToGlobal(QPoint(x, y))
+            local_pos = target.mapFromGlobal(global_pos)
+            angle_delta = QPoint(0, int(delta * 120))
+            wheel_evt = QWheelEvent(
+                QPointF(local_pos),
+                QPointF(global_pos),
+                QPoint(0, 0),
+                angle_delta,
+                Qt.MouseButton.NoButton,
+                Qt.KeyboardModifier.NoModifier,
+                Qt.ScrollPhase.NoScrollPhase,
+                False,
+            )
+            QApplication.sendEvent(target, wheel_evt)
         except Exception as e:
             print(f"[AirOS Shell] Scroll simulation warning: {e}")
 
@@ -726,6 +877,8 @@ class AirOSShell(QWidget):
 
     def _on_pause_toggled(self, paused: bool):
         self.is_tracking_paused = paused
+        if paused:
+            self._release_internal_drag()
         if self.camera_thread:
             self.camera_thread.pause_tracking(paused)
 
@@ -738,6 +891,14 @@ class AirOSShell(QWidget):
             "All temporary cache buffers are clear."
         )
 
+    def _keep_cursor_on_top(self):
+        """Keeps the virtual cursor above interactive desktop surfaces, while preserving lock-screen priority."""
+        if not hasattr(self, "cursor_overlay") or not self.cursor_overlay.isVisible():
+            return
+        self.cursor_overlay.raise_()
+        if hasattr(self, "login_overlay") and self.login_overlay.isVisible():
+            self.login_overlay.raise_()
+
     def _toggle_start_menu(self):
         if self.start_menu.isVisible():
             self.start_menu.hide()
@@ -747,6 +908,7 @@ class AirOSShell(QWidget):
             self.start_menu.move(sx, sy)
             self.start_menu.show()
             self.start_menu.raise_()
+            self._keep_cursor_on_top()
 
     def _toggle_control_center(self):
         if self.control_center.isVisible():
@@ -757,6 +919,7 @@ class AirOSShell(QWidget):
             self.control_center.move(cx, cy)
             self.control_center.show()
             self.control_center.raise_()
+            self._keep_cursor_on_top()
 
     def _toggle_keyboard(self):
         if self.keyboard.isVisible():
@@ -767,6 +930,7 @@ class AirOSShell(QWidget):
             self.keyboard.move(kx, ky)
             self.keyboard.show()
             self.keyboard.raise_()
+            self._keep_cursor_on_top()
 
     def _toggle_show_desktop(self):
         win_map = self.windows_by_workspace[self.current_workspace]
@@ -1000,6 +1164,9 @@ class AirOSShell(QWidget):
             if self.login_overlay.isVisible():
                 self.login_overlay.raise_()
 
+        # Keep virtual cursor above interactive surfaces (login overlay retains priority when visible)
+        self._keep_cursor_on_top()
+
     def lock_screen(self):
         """Locks the AirOS desktop with Biometric Fingerprint Authentication."""
         if hasattr(self, "login_overlay"):
@@ -1036,7 +1203,13 @@ class AirOSShell(QWidget):
 
         painter.end()
 
+    def changeEvent(self, event):
+        if event.type() == QEvent.Type.WindowDeactivate:
+            self._release_internal_drag()
+        super().changeEvent(event)
+
     def closeEvent(self, event):
+        self._release_internal_drag()
         if hasattr(self, "voice_engine") and self.voice_engine:
             self.voice_engine.stop()
         if hasattr(self, "camera_thread") and self.camera_thread:
